@@ -9,22 +9,33 @@
 
   Writes into book sidecar custom_metadata.lua → custom_props
 
-  Folder open: only processes EPUBs with NO native sidecar; runs CoverBrowser
-  extractBookInfo (native metadata) + this OPF parse.
+  Does not run CoverBrowser extractBookInfo on the UI thread.
+  Native covers/metadata stay CoverBrowser's background extractor.
+  After that extractor (or when BookInfo / CreDocument asks), this
+  patch parses the OPF once and sets custom_props._epub_extra_done.
+
+  Folder open: scans EPUBs that are not yet marked done and parses
+  OPF only, one file per UI tick.
 ]]
 
 local logger = require("logger")
 local DocSettings = require("docsettings")
 local _ = require("gettext")
 
-local EPUB_EXTS = { [".epub"] = true, [".kepub"] = true, [".kepub.epub"] = true }
+-- filepath → parsed extras (or false if OPF missing / empty extras)
+local extras_cache = {}
+-- filepath → true after a completed extras pass (success or give-up)
+local extras_done = {}
+-- filepath → true while a pass is running (blocks re-entrant zip opens)
+local extras_busy = {}
 
 local function is_epub(file)
-    if not file then return false end
+    if type(file) ~= "string" or file == "" then return false end
     local lower = file:lower()
-    for ext in pairs(EPUB_EXTS) do
-        if lower:sub(-#ext) == ext then return true end
-    end
+    -- Longest suffix first so ".kepub.epub" wins over ".epub"
+    if lower:sub(-11) == ".kepub.epub" then return true end
+    if lower:sub(-6) == ".kepub" then return true end
+    if lower:sub(-5) == ".epub" then return true end
     return false
 end
 
@@ -49,8 +60,55 @@ local function normalize_role(role)
     return nil
 end
 
+local function empty_extra()
+    return { illustrators = {}, translators = {}, subtitle = nil }
+end
+
+local function extra_from_custom_props(c)
+    if type(c) ~= "table" then return nil end
+    local illustrators = c.illustrators
+    if type(illustrators) ~= "table" then
+        illustrators = {}
+    end
+    local translators = c.translators
+    if type(translators) ~= "table" then
+        translators = {}
+    end
+    return {
+        illustrators = illustrators,
+        translators = translators,
+        subtitle = (type(c.subtitle) == "string" and c.subtitle ~= "") and c.subtitle or nil,
+    }
+end
+
+local function read_custom_props(filepath)
+    local custom_file = DocSettings:findCustomMetadataFile(filepath)
+    if not custom_file then return nil end
+    local s = DocSettings.openSettingsFile(custom_file)
+    return s and s:readSetting("custom_props") or nil
+end
+
+local function remember_done(filepath, extra)
+    extras_done[filepath] = true
+    extras_cache[filepath] = extra or false
+end
+
+-- Cheap skip: memory first, then custom_metadata.lua flag (not metadata.*.lua).
+local function already_done(filepath)
+    if extras_done[filepath] then
+        return true, extras_cache[filepath]
+    end
+    local c = read_custom_props(filepath)
+    if c and c._epub_extra_done then
+        local extra = extra_from_custom_props(c)
+        remember_done(filepath, extra)
+        return true, extra
+    end
+    return false, nil
+end
+
 local function parse_opf_extra(opf)
-    local out = { illustrators = {}, translators = {}, subtitle = nil }
+    local out = empty_extra()
     if not opf or opf == "" then return out end
 
     local people = {}
@@ -109,10 +167,14 @@ local function parse_opf_extra(opf)
 
     -- subtitle
     local titles_by_id = {}
+    local titles_in_order = {}
     for tag, rest in opf:gmatch("<(dc:title[^>]*)>(.-)</dc:title>") do
         local id = xml_attr(tag, "id")
         local text = extract_text(rest)
-        if id and text ~= "" then titles_by_id[id] = text end
+        if text ~= "" then
+            table.insert(titles_in_order, text)
+            if id then titles_by_id[id] = text end
+        end
     end
 
     for tag, rest in opf:gmatch("<(meta[^>]*)>(.-)</meta>") do
@@ -153,19 +215,24 @@ local function parse_opf_extra(opf)
             if text ~= "" then out.subtitle = text break end
         end
     end
-    if not out.subtitle then
-        local count = 0
-        for rest in opf:gmatch("<dc:title[^>]*>(.-)</dc:title>") do
-            count = count + 1
-            local text = extract_text(rest)
-            if count == 2 and text ~= "" then
-                out.subtitle = text
-                break
-            end
-        end
+    if not out.subtitle and titles_in_order[2] then
+        out.subtitle = titles_in_order[2]
     end
 
     return out
+end
+
+local function extract_named(reader, path)
+    if not path or path == "" then return nil end
+    local data = reader:extractToMemory(path)
+    if data and data ~= "" then return data end
+    -- Some archives store the same member with backslashes or a leading ./
+    local alt = path:gsub("^%./", ""):gsub("/", "\\")
+    if alt ~= path then
+        data = reader:extractToMemory(alt)
+        if data and data ~= "" then return data end
+    end
+    return nil
 end
 
 local function get_opf_from_epub(filepath)
@@ -176,22 +243,46 @@ local function get_opf_from_epub(filepath)
         return nil
     end
 
-    local container_xml
-    local opf_candidates = {}
+    local function finish(opf)
+        reader:close()
+        return opf
+    end
 
+    -- Fast path: pull container.xml by name, then the OPF by name.
+    -- Avoids listing every image in a large EPUB.
+    local container_xml = extract_named(reader, "META-INF/container.xml")
+    local opf_path
+    if container_xml then
+        opf_path = container_xml:match('full%-path%s*=%s*"([^"]+)"')
+                or container_xml:match("full%-path%s*=%s*'([^']+)'")
+        if opf_path then
+            opf_path = opf_path:gsub("^%./", ""):gsub("\\", "/")
+        end
+    end
+    if opf_path then
+        local opf = extract_named(reader, opf_path)
+        if opf then return finish(opf) end
+    end
+
+    -- Fallback: walk entries only until we have container.xml and/or an .opf
+    local opf_candidates = {}
+    local found_container = container_xml ~= nil
     for entry in reader:iterate() do
         if entry.mode == "file" then
             local p = entry.path:gsub("\\", "/")
-            if p == "META-INF/container.xml" or p:match("META%-INF/container%.xml$") then
-                container_xml = reader:extractToMemory(entry.path)
+            if not found_container and (p == "META-INF/container.xml" or p:match("META%-INF/container%.xml$")) then
+                container_xml = reader:extractToMemory(entry.path) or container_xml
+                found_container = container_xml ~= nil
             elseif p:lower():match("%.opf$") then
                 table.insert(opf_candidates, entry.path)
+            end
+            if found_container and #opf_candidates > 0 then
+                break
             end
         end
     end
 
-    local opf_path
-    if container_xml then
+    if not opf_path and container_xml then
         opf_path = container_xml:match('full%-path%s*=%s*"([^"]+)"')
                 or container_xml:match("full%-path%s*=%s*'([^']+)'")
         if opf_path then
@@ -202,21 +293,24 @@ local function get_opf_from_epub(filepath)
         opf_path = opf_candidates[1]
     end
 
-    local opf
     if opf_path then
-        opf = reader:extractToMemory(opf_path)
-        if not opf then
-            reader:close()
-            reader = Archiver.Reader:new()
-            if reader:open(filepath) then
-                for _ in reader:iterate() do end
-                opf = reader:extractToMemory(opf_path)
+        local opf = extract_named(reader, opf_path)
+        if opf then return finish(opf) end
+        -- Last resort: match the listed zip member name exactly
+        for i = 1, #opf_candidates do
+            if opf_candidates[i]:gsub("\\", "/") == opf_path
+                    or opf_candidates[i] == opf_path then
+                opf = reader:extractToMemory(opf_candidates[i])
+                if opf then return finish(opf) end
             end
+        end
+        if #opf_candidates > 0 then
+            opf = reader:extractToMemory(opf_candidates[1])
+            if opf then return finish(opf) end
         end
     end
 
-    reader:close()
-    return opf
+    return finish(nil)
 end
 
 local function save_extra_metadata(filepath, extra)
@@ -270,35 +364,52 @@ end
 
 local function extract_and_cache(filepath)
     if not is_epub(filepath) then return end
+    if extras_busy[filepath] then return extras_cache[filepath] end
 
-    -- Skip re-parse if we already completed an extras pass
-    local custom_file = DocSettings:findCustomMetadataFile(filepath)
-    if custom_file then
-        local s = DocSettings.openSettingsFile(custom_file)
-        local c = s and s:readSetting("custom_props") or {}
-        if c._epub_extra_done then
-            return c
+    local done, cached = already_done(filepath)
+    if done then return cached or nil end
+
+    extras_busy[filepath] = true
+
+    local extra
+    local ok, err = pcall(function()
+        local opf = get_opf_from_epub(filepath)
+        if not opf then
+            logger.warn("epub-extra-metadata: no OPF for", filepath)
+            extra = empty_extra()
+        else
+            extra = parse_opf_extra(opf)
+            logger.info("epub-extra-metadata: parsed", filepath,
+                "subtitle=", tostring(extra.subtitle),
+                "translators=", #extra.translators,
+                "illustrators=", #extra.illustrators)
         end
+        save_extra_metadata(filepath, extra)
+    end)
+
+    extras_busy[filepath] = nil
+
+    if not ok then
+        logger.warn("epub-extra-metadata: extract failed for", filepath, err)
+        -- Do not set done: a later call (e.g. after a transient I/O error) may work.
+        return nil
     end
 
-    local opf = get_opf_from_epub(filepath)
-    if not opf then
-        logger.warn("epub-extra-metadata: no OPF for", filepath)
-        -- Still mark done so folder scan does not retry endlessly
-        save_extra_metadata(filepath, { illustrators = {}, translators = {}, subtitle = nil })
-        return
-    end
-    local extra = parse_opf_extra(opf)
-    logger.info("epub-extra-metadata: parsed", filepath,
-        "subtitle=", tostring(extra.subtitle),
-        "translators=", #extra.translators,
-        "illustrators=", #extra.illustrators)
-    save_extra_metadata(filepath, extra)
+    remember_done(filepath, extra)
     return extra
 end
 
-local function has_sidecar(filepath)
-    return DocSettings:hasSidecarFile(filepath) and true or false
+local function apply_extra_to_props(props, extra)
+    if not extra then return props end
+    props = props or {}
+    if extra.subtitle then props.subtitle = extra.subtitle end
+    if extra.illustrators and #extra.illustrators > 0 then
+        props.illustrator = table.concat(extra.illustrators, "; ")
+    end
+    if extra.translators and #extra.translators > 0 then
+        props.translator = table.concat(extra.translators, "; ")
+    end
+    return props
 end
 
 local function get_bookinfomanager()
@@ -309,30 +420,6 @@ local function get_bookinfomanager()
     return nil
 end
 
---- Native CoverBrowser extract + our OPF extras. Only when no sidecar exists.
-local function extract_full_if_no_sidecar(filepath)
-    if not filepath or not is_epub(filepath) then return end
-    if has_sidecar(filepath) then return end
-
-    local BIM = get_bookinfomanager()
-    if BIM and BIM.extractBookInfo then
-        local ok = pcall(function()
-            BIM:extractBookInfo(filepath)
-        end)
-        if not ok then
-            pcall(function() BIM.extractBookInfo(BIM, filepath) end)
-        end
-    end
-
-    pcall(extract_and_cache, filepath)
-end
-
-local function try_extract_if_needed(filepath)
-    if not filepath or not is_epub(filepath) then return end
-    if has_sidecar(filepath) then return end
-    extract_full_if_no_sidecar(filepath)
-end
-
 -- ---------- BookInfo / CreDocument hooks ----------
 
 local BookInfo = require("apps/filemanager/filemanagerbookinfo")
@@ -341,15 +428,8 @@ function BookInfo:getDocProps(file, book_props, no_open_document)
     local props = orig_getDocProps(self, file, book_props, no_open_document)
     if is_epub(file) then
         local ok, extra = pcall(extract_and_cache, file)
-        if ok and extra then
-            props = props or {}
-            if extra.subtitle then props.subtitle = extra.subtitle end
-            if extra.illustrators and #extra.illustrators > 0 then
-                props.illustrator = table.concat(extra.illustrators, "; ")
-            end
-            if extra.translators and #extra.translators > 0 then
-                props.translator = table.concat(extra.translators, "; ")
-            end
+        if ok then
+            props = apply_extra_to_props(props, extra)
         end
     end
     return props
@@ -361,14 +441,8 @@ function CreDocument:getProps()
     local props = orig_getProps(self)
     if self.file and is_epub(self.file) then
         local ok, extra = pcall(extract_and_cache, self.file)
-        if ok and extra then
-            if extra.subtitle then props.subtitle = extra.subtitle end
-            if extra.illustrators and #extra.illustrators > 0 then
-                props.illustrator = table.concat(extra.illustrators, "; ")
-            end
-            if extra.translators and #extra.translators > 0 then
-                props.translator = table.concat(extra.translators, "; ")
-            end
+        if ok then
+            props = apply_extra_to_props(props, extra)
         end
     end
     return props
@@ -388,19 +462,14 @@ if BookInfo.prop_text then
 end
 
 -- ---------- CoverBrowser hooks ----------
+-- getBookInfo is called for every visible tile. Do not open the EPUB there.
+-- extractBookInfo runs in CoverBrowser's background subprocess: parse OPF then.
 
 local function patch_bookinfomanager()
     local BookInfoManager = get_bookinfomanager()
     if not BookInfoManager then return end
-
-    if BookInfoManager.getBookInfo then
-        local orig = BookInfoManager.getBookInfo
-        function BookInfoManager.getBookInfo(self, filepath, ...)
-            local bookinfo = orig(self, filepath, ...)
-            pcall(try_extract_if_needed, filepath)
-            return bookinfo
-        end
-    end
+    if BookInfoManager._epub_extra_patched then return end
+    BookInfoManager._epub_extra_patched = true
 
     if BookInfoManager.extractBookInfo then
         local orig = BookInfoManager.extractBookInfo
@@ -422,18 +491,21 @@ if userpatch.registerPatchPluginFunc then
     end)
 end
 
--- ---------- Folder open: only books with NO sidecar ----------
+-- ---------- Folder open: OPF extras only, books not yet marked done ----------
 
 local SCAN_ON_FOLDER_OPEN = true
-local SCAN_MAX_FILES = 40
-local SCAN_YIELD_EVERY = 2
+local SCAN_MAX_FILES = 20
+local SCAN_YIELD_EVERY = 1
+
+local scan_running = false
 
 if SCAN_ON_FOLDER_OPEN then
     local FileManager = require("apps/filemanager/filemanager")
     local lfs = require("libs/libkoreader-lfs")
 
-    local function scan_folder_no_sidecar(path)
-        if not path or path == "" then return end
+    local function scan_folder_pending_extras(path)
+        if type(path) ~= "string" or path == "" then return end
+        if scan_running then return end
 
         local list = {}
         local ok, iter, dir_obj = pcall(lfs.dir, path)
@@ -441,37 +513,45 @@ if SCAN_ON_FOLDER_OPEN then
         for name in iter, dir_obj do
             if name ~= "." and name ~= ".." then
                 local full = path .. "/" .. name
-                local attr = lfs.attributes(full)
-                if attr and attr.mode == "file" and is_epub(full) and not has_sidecar(full) then
-                    table.insert(list, full)
-                    if #list >= SCAN_MAX_FILES then break end
+                if is_epub(full) and not extras_done[full] then
+                    local attr = lfs.attributes(full, "mode")
+                    if attr == "file" then
+                        local done = already_done(full)
+                        if not done then
+                            table.insert(list, full)
+                            if #list >= SCAN_MAX_FILES then break end
+                        end
+                    end
                 end
             end
         end
         if #list == 0 then return end
 
-        logger.info("epub-extra-metadata: folder scan", #list, "books without sidecar in", path)
+        logger.info("epub-extra-metadata: folder scan", #list, "books pending extras in", path)
 
         local UIManager = require("ui/uimanager")
         local i = 1
+        scan_running = true
 
         local function step()
             if i > #list then
+                scan_running = false
                 logger.info("epub-extra-metadata: folder scan done")
                 return
             end
             local fp = list[i]
             i = i + 1
-            if not has_sidecar(fp) then
-                extract_full_if_no_sidecar(fp)
+            if not extras_busy[fp] and not extras_done[fp] then
+                pcall(extract_and_cache, fp)
             end
             if i <= #list then
-                if (i % SCAN_YIELD_EVERY) == 0 then
+                if SCAN_YIELD_EVERY <= 1 or (i % SCAN_YIELD_EVERY) == 0 then
                     UIManager:nextTick(step)
                 else
                     step()
                 end
             else
+                scan_running = false
                 logger.info("epub-extra-metadata: folder scan done")
             end
         end
@@ -481,15 +561,34 @@ if SCAN_ON_FOLDER_OPEN then
 
     if FileManager.showFiles and not FileManager._epub_extra_scan_hook then
         local orig_showFiles = FileManager.showFiles
-        function FileManager.showFiles(path, ...)
-            local ret = orig_showFiles(path, ...)
+        function FileManager:showFiles(path, ...)
+            local ret = orig_showFiles(self, path, ...)
             local UIManager = require("ui/uimanager")
             UIManager:nextTick(function()
-                pcall(scan_folder_no_sidecar, path)
+                pcall(scan_folder_pending_extras, path)
             end)
             return ret
         end
         FileManager._epub_extra_scan_hook = true
+    end
+
+    -- showFiles only constructs FM. Later folder moves use changeToPath.
+    local ok_fc, FileChooser = pcall(require, "ui/widget/filechooser")
+    if ok_fc and FileChooser and FileChooser.changeToPath and not FileChooser._epub_extra_scan_hook then
+        local orig_change = FileChooser.changeToPath
+        function FileChooser:changeToPath(path, ...)
+            local ret = orig_change(self, path, ...)
+            local folder = path
+            if type(folder) ~= "string" or folder == "" then
+                folder = self.path
+            end
+            local UIManager = require("ui/uimanager")
+            UIManager:nextTick(function()
+                pcall(scan_folder_pending_extras, folder)
+            end)
+            return ret
+        end
+        FileChooser._epub_extra_scan_hook = true
     end
 end
 

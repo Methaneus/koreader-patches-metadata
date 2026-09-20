@@ -9,23 +9,22 @@ Extracts more metadata from epubs, and writes it to a custom file in the sidecar
 title type: subtitle
 contributor types: translator, illustrator
 ```
-Only extracts from books without sidecar, and because it reads _all_ metadata on opening a folder (otherwise, you'd have to open the book first before it'd extract), the first time it can be SLOW. Doesn't add to anything without any of the next patches. Can be expanded to extract more, if desired.
+Only extracts from books without custom sidecar, and because it reads _all_ metadata on opening a folder (otherwise, you'd have to open the book first before it'd extract), the first time it can be SLOW. Doesn't add to anything without any of the next patches. Can be expanded to extract more, if desired.
+
+Will only update once 20 new books or so are ready to extract, or when a new book is opened.
 <br/><br/>
 
-### 2-ui-display-title-with-subtitle.lua
+### 2-ui-authors-and-title.lua
 **Requires 2-epub-extra-metadata.lua**<br/>
-Patches native and SimpleUI views to use a display title (Full Title) combining the title with the previously extracted subtitle:
+Patches native (and SimpleUI) views to inject extracted contributors (translator, illustrator) in the author field; and to use a display title (Full Title), combining the title with the previously extracted subtitle:
 ```
 With:    Perfume: The Story of a Murderer
 Without: American Psycho
 ```
-Toggles in the patch to enable/disable (everything enabled by default) injection. Option in Status Bar config to add Full Title to the status bar.
+Toggles in the patch to enable/disable (everything enabled by default) injection of subtitle, illustrator, translator. Option in Status Bar config to add Full Title to the status bar.
 
-### 2-ui-authors-with-roles.lua
-**Requires 2-epub-extra-metadata.lua, if you use the extra contributors**<br/>
-Does multiple things, each togglable in the patch by a boolean:
-- Comma-separated authors: Authors are separated by a comma, instead of a newline. Only newlines when overflow is required for word-wrapping.
-- Add contributors: Adds contributors previously extracted, with a suffix, to the author field. Boolean each for Translator and Illustrator.
+## 2-ui-authors-commas.lua
+Comma-separated authors: Authors are separated by a comma, instead of a newline. Only newlines when overflow is required for word-wrapping.
 
 ## 2-lang-quotes.lua
 User-configurable automatic quote-tag localization (including nested) based on epub's embedded language tag. Examples:
@@ -36,6 +35,8 @@ en-GB: ‘Hello’ / nested “…”
 de, de-DE „Hallo“ / nested ‚…‘
 ```
 Includes configurable fallback-style (default en-US). Matched case-insensitively, more specific keys win (en-GB > en).
+
+This should be included in KOReader itself, but that supposedly only applies to lang modifiers in the tag, not based on the entire epub itself.
 
 # Screenshots
 ### 2-ui-authors-with-roles.lua _with_ 2-ui-display-title-with-subtitle.lua
