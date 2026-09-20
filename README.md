@@ -27,6 +27,7 @@ Toggles in the patch to enable/disable (everything enabled by default) injection
 Comma-separated authors: Authors are separated by a comma, instead of a newline. Only newlines when overflow is required for word-wrapping.
 
 ## 2-lang-quotes.lua
+_KOReader should have this build in if there's a lang tag in the element, but it didn't work for me. Might not be needed at all, further testing is necessary._<br/>
 User-configurable automatic quote-tag localization (including nested) based on epub's embedded language tag. Examples:
 ```
 LANGUAGE TAG: QUOTE, NESTED QUOTE
@@ -47,4 +48,4 @@ This should be included in KOReader itself, but that supposedly only applies to 
 <img src="/screenshots/newline%201.png" width="25%"/> <img src="/screenshots/newline%202.png" width="25%"/>
 
 #### Authors in author view:
-<img src="/screenshots/author%2view.png" width="25%"/>
+<img src="/screenshots/author%20view.png" width="25%"/>
