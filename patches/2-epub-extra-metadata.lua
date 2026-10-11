@@ -2,9 +2,10 @@
   2-epub-extra-metadata.lua
 
   Extracts from EPUB OPF (EPUB2 + EPUB3):
-    - illustrator / translator (dc:creator & dc:contributor)
+    - illustrator / translator / photographer / editor
+      (dc:creator & dc:contributor)
         * EPUB2: opf:role / role on the element
-        * EPUB3: <meta refines="#id" property="role">trl|ill</meta>
+        * EPUB3: <meta refines="#id" property="role">trl|ill|pht|edt</meta>
     - subtitle (title-type, dc:subtitle, 2nd dc:title)
 
   Writes into book sidecar custom_metadata.lua → custom_props
@@ -57,11 +58,13 @@ local function normalize_role(role)
     role = role:gsub("^marc:relators:", "")
     if role == "ill" or role == "illustrator" then return "illustrator" end
     if role == "trl" or role == "translator" then return "translator" end
+    if role == "pht" or role == "photographer" then return "photographer" end
+    if role == "edt" or role == "editor" then return "editor" end
     return nil
 end
 
 local function empty_extra()
-    return { illustrators = {}, translators = {}, subtitle = nil }
+    return { illustrators = {}, translators = {}, photographers = {}, editors = {}, subtitle = nil }
 end
 
 local function extra_from_custom_props(c)
@@ -74,9 +77,19 @@ local function extra_from_custom_props(c)
     if type(translators) ~= "table" then
         translators = {}
     end
+    local photographers = c.photographers
+    if type(photographers) ~= "table" then
+        photographers = {}
+    end
+    local editors = c.editors
+    if type(editors) ~= "table" then
+        editors = {}
+    end
     return {
         illustrators = illustrators,
         translators = translators,
+        photographers = photographers,
+        editors = editors,
         subtitle = (type(c.subtitle) == "string" and c.subtitle ~= "") and c.subtitle or nil,
     }
 end
@@ -153,10 +166,16 @@ local function parse_opf_extra(opf)
         end
     end
 
-    local seen = { illustrator = {}, translator = {} }
+    local seen = { illustrator = {}, translator = {}, photographer = {}, editor = {} }
+    local buckets = {
+        illustrator = out.illustrators,
+        translator = out.translators,
+        photographer = out.photographers,
+        editor = out.editors,
+    }
     for _, person in ipairs(people_list) do
-        if person.role == "illustrator" or person.role == "translator" then
-            local bucket = person.role == "illustrator" and out.illustrators or out.translators
+        local bucket = buckets[person.role]
+        if bucket then
             local key = person.name:lower()
             if not seen[person.role][key] then
                 seen[person.role][key] = true
@@ -347,6 +366,14 @@ local function save_extra_metadata(filepath, extra)
         custom_props.translator = table.concat(extra.translators, "; ")
         custom_props.translators = extra.translators
     end
+    if extra.photographers and #extra.photographers > 0 then
+        custom_props.photographer = table.concat(extra.photographers, "; ")
+        custom_props.photographers = extra.photographers
+    end
+    if extra.editors and #extra.editors > 0 then
+        custom_props.editor = table.concat(extra.editors, "; ")
+        custom_props.editors = extra.editors
+    end
     -- Mark done even when OPF had no extra fields, so we do not re-parse forever
     custom_props._epub_extra_done = true
 
@@ -356,7 +383,9 @@ local function save_extra_metadata(filepath, extra)
         logger.info("epub-extra-metadata: saved", filepath,
             "subtitle=", tostring(custom_props.subtitle),
             "translator=", tostring(custom_props.translator),
-            "illustrator=", tostring(custom_props.illustrator))
+            "illustrator=", tostring(custom_props.illustrator),
+            "photographer=", tostring(custom_props.photographer),
+            "editor=", tostring(custom_props.editor))
     else
         logger.warn("epub-extra-metadata: flushCustomMetadata failed for", filepath)
     end
@@ -382,7 +411,9 @@ local function extract_and_cache(filepath)
             logger.info("epub-extra-metadata: parsed", filepath,
                 "subtitle=", tostring(extra.subtitle),
                 "translators=", #extra.translators,
-                "illustrators=", #extra.illustrators)
+                "illustrators=", #extra.illustrators,
+                "photographers=", #extra.photographers,
+                "editors=", #extra.editors)
         end
         save_extra_metadata(filepath, extra)
     end)
@@ -408,6 +439,12 @@ local function apply_extra_to_props(props, extra)
     end
     if extra.translators and #extra.translators > 0 then
         props.translator = table.concat(extra.translators, "; ")
+    end
+    if extra.photographers and #extra.photographers > 0 then
+        props.photographer = table.concat(extra.photographers, "; ")
+    end
+    if extra.editors and #extra.editors > 0 then
+        props.editor = table.concat(extra.editors, "; ")
     end
     return props
 end
@@ -451,7 +488,7 @@ end
 if BookInfo.props then
     local seen = {}
     for _, k in ipairs(BookInfo.props) do seen[k] = true end
-    for _, k in ipairs({ "subtitle", "illustrator", "translator" }) do
+    for _, k in ipairs({ "subtitle", "illustrator", "translator", "photographer", "editor" }) do
         if not seen[k] then table.insert(BookInfo.props, k) end
     end
 end
@@ -459,6 +496,8 @@ if BookInfo.prop_text then
     BookInfo.prop_text.subtitle = _("Subtitle:")
     BookInfo.prop_text.illustrator = _("Illustrator(s):")
     BookInfo.prop_text.translator = _("Translator(s):")
+    BookInfo.prop_text.photographer = _("Photographer(s):")
+    BookInfo.prop_text.editor = _("Editor(s):")
 end
 
 -- ---------- CoverBrowser hooks ----------

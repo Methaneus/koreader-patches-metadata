@@ -2,7 +2,8 @@
   2-ui-authors-and-title.lua
 
   Library display of fields written by 2-epub-extra-metadata.lua:
-    - authors + illustrator / translator (one person per line)
+    - authors + illustrator / translator / photographer / editor
+      (one person per line)
     - Title: Subtitle (optional)
 
   Identity / author-browse always uses newlines between people.
@@ -38,6 +39,18 @@ local OPTIONS = {
             id          = "translator",
             label       = gettext("Translator"),
             custom_keys = { "translators", "translator" },
+        },
+        {
+            enabled     = true,
+            id          = "photographer",
+            label       = gettext("Photographer"),
+            custom_keys = { "photographers", "photographer" },
+        },
+        {
+            enabled     = true,
+            id          = "editor",
+            label       = gettext("Editor"),
+            custom_keys = { "editors", "editor" },
         },
         {
             enabled     = true,
@@ -925,4 +938,6 @@ end
 logger.info("authors-and-title: patch loaded subtitle=",
     tostring(role_enabled("subtitle")),
     "illustrator=", tostring(role_enabled("illustrator")),
-    "translator=", tostring(role_enabled("translator")))
+    "translator=", tostring(role_enabled("translator")),
+    "photographer=", tostring(role_enabled("photographer")),
+    "editor=", tostring(role_enabled("editor")))

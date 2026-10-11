@@ -7,7 +7,7 @@ AI-assisted coding.
 Extracts more metadata from epubs, and writes it to a custom file in the sidecar. Currently only extracts (because I only need/want) the following:
 ```
 title type: subtitle
-contributor types: translator, illustrator
+contributor types: translator, editor, illustrator, photographer
 ```
 Only extracts from books without custom sidecar, and because it reads _all_ metadata on opening a folder (otherwise, you'd have to open the book first before it'd extract), the first time it can be SLOW. Doesn't add to anything without any of the next patches. Can be expanded to extract more, if desired.
 
@@ -16,10 +16,19 @@ Will only update once 20 new books or so are ready to extract, or when a new boo
 
 ### 2-ui-authors-and-title.lua
 **Requires 2-epub-extra-metadata.lua**<br/>
-Patches native (and SimpleUI) views to inject extracted contributors (translator, illustrator) in the author field; and to use a display title (Full Title), combining the title with the previously extracted subtitle:
+Patches native (and SimpleUI) views to inject extracted contributors (translator, editor, illustrator, photographer) in the author field.
 ```
+Author field of The Witch's House: The Diary of Ellen:
+
+with:    Fummy, Oguchi (Illustrator), vgperson (Translator)
+Without: Fummy
+```
+It also uses a display title (Full Title), combining the title with the previously extracted subtitle.
+```
+Title field or Perfume: The Story of a Murderer:
+
 With:    Perfume: The Story of a Murderer
-Without: American Psycho
+Without: Perfume
 ```
 Toggles in the patch to enable/disable (everything enabled by default) injection of subtitle, illustrator, translator. Option in Status Bar config to add Full Title to the status bar.
 
