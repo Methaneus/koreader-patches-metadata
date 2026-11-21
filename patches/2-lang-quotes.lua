@@ -1,11 +1,22 @@
 --[[
   2-lang-quotes.lua
 
-  Enforce CSS quotation marks for <q> based on the EPUB language
-  (dc:language / html lang / typography language tag).
+  Set default CSS quotation marks for <q> from the EPUB / typography
+  language (dc:language, typography language tag, or custom language).
+
+  In-document lang= is left to KOReader typography when "Respect embedded
+  lang tags" is enabled: this patch sets book-level quotes on :root/html/body
+  and uses content: open-quote / close-quote, without !important, so a
+  nested lang= can still override.
+
+  KOReader already has per-language quotes in CREngine typography. Try that
+  first (Typography rules → Book language, and "Respect embedded lang tags").
+  Keep this patch only if <q> marks still do not follow the book language.
+
+  Opt out: set OPTIONS.enabled = false below, or remove this file from
+  koreader/patches/. Restart KOReader after editing.
 
   Edit QUOTE_STYLES below to add or change a language.
-  Restart KOReader after editing.
 
   Example (German):
     <q>Hallo</q>  →  „Hallo“
@@ -21,6 +32,7 @@ local Event = require("ui/event")
 -- =============================================================================
 
 local OPTIONS = {
+    -- Set to false to disable this patch without deleting the file.
     enabled = true,
 
     -- If metadata has no language (or an unknown tag), use this style key
@@ -225,33 +237,24 @@ local function build_quotes_css(style_key)
         n_open, n_close = p_open, p_close
     end
 
-    -- quotes: property (if the engine honours it) + explicit ::before/::after
-    -- so <q> still gets marks even when open-quote is unsupported.
+    -- Book-level quotes only, no !important, no hardcoded glyphs on every
+    -- q::before. content: open-quote follows the quotes property (and lets
+    -- CREngine typography honour in-document lang= when that is enabled).
     return string.format([[
-/* lang-quotes: %s */
-q {
-    quotes: "%s" "%s" "%s" "%s" !important;
+/* lang-quotes: %s (book language; in-document lang= is not forced) */
+:root, html, body {
+    quotes: "%s" "%s" "%s" "%s";
 }
-q:before, q::before {
-    content: "%s" !important;
+q::before, q:before {
+    content: open-quote;
 }
-q:after, q::after {
-    content: "%s" !important;
-}
-q q:before, q q::before {
-    content: "%s" !important;
-}
-q q:after, q q::after {
-    content: "%s" !important;
+q::after, q:after {
+    content: close-quote;
 }
 ]],
         style_key,
         css_escape_quote(p_open), css_escape_quote(p_close),
-        css_escape_quote(n_open), css_escape_quote(n_close),
-        css_escape_quote(p_open),
-        css_escape_quote(p_close),
-        css_escape_quote(n_open),
-        css_escape_quote(n_close))
+        css_escape_quote(n_open), css_escape_quote(n_close))
 end
 
 local function document_language(ui)
