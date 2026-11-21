@@ -9,6 +9,9 @@
     - CoverBrowser SQLite authors column
     - Book information / author-browse identity
 
+  CoverBrowser: returns a shallow copy of getBookInfo() so the cached
+  row's authors field is not mutated.
+
   Load after 2-ui-authors-and-title.lua.
 ]]
 
@@ -18,6 +21,15 @@ local OPTIONS = {
     enabled = true,
     separator = ", ",
 }
+
+local function shallow_copy(t)
+    if type(t) ~= "table" then return t end
+    local c = {}
+    for k, v in pairs(t) do
+        c[k] = v
+    end
+    return c
+end
 
 local function newlines_to_commas(s)
     if not OPTIONS.enabled then return s end
@@ -57,7 +69,11 @@ local function patch_bim()
         function BIM.getBookInfo(self, filepath, ...)
             local info = orig(self, filepath, ...)
             if type(info) == "table" and type(info.authors) == "string" then
-                info.authors = newlines_to_commas(info.authors)
+                -- Copy so CoverBrowser's cached row is not mutated.
+                info = shallow_copy(info)
+                local display = newlines_to_commas(info.authors)
+                info.authors_display = display
+                info.authors = display
             end
             return info
         end
