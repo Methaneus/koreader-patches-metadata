@@ -6,6 +6,11 @@
       (one person per line)
     - Title: Subtitle (optional)
 
+  Display-only: role-suffixed authors and "Title: Subtitle" are computed
+  in memory and are not written to custom_props.authors / custom_props.title.
+  A one-time migration restores any values this patch previously stored
+  there (identified via _plain_authors / _plain_title).
+
   Identity / author-browse always uses newlines between people.
   Comma-separated card labels live in 2-ui-authors-commas.lua.
 
@@ -68,6 +73,15 @@ local OPTIONS = {
 
 local TITLE_SEPARATOR = ": "
 
+local function shallow_copy(t)
+    if type(t) ~= "table" then return t end
+    local c = {}
+    for k, v in pairs(t) do
+        c[k] = v
+    end
+    return c
+end
+
 local function role_spec(id)
     for i = 1, #OPTIONS.roles do
         local r = OPTIONS.roles[i]
@@ -93,11 +107,15 @@ local function person_roles()
 end
 
 -- =============================================================================
--- Sidecar (always custom_metadata.lua; merge on write)
+-- Sidecar (read custom_metadata.lua; display values are not written back)
 -- =============================================================================
 
 -- filepath → custom_props. Re-read from disk until extras has marked done.
 local custom_cache = {}
+-- filepath → true after a legacy display-metadata migration attempt
+local migrated = {}
+-- Assigned later, once identity/title helpers exist.
+local migrate_legacy_display_props
 
 local function read_custom_from_disk(filepath)
     if not filepath then return {}, nil end
@@ -110,6 +128,9 @@ end
 
 local function read_custom_props(filepath)
     if not filepath then return {} end
+    if migrate_legacy_display_props then
+        migrate_legacy_display_props(filepath)
+    end
     local cached = custom_cache[filepath]
     if cached and cached._epub_extra_done then
         return cached
@@ -117,25 +138,6 @@ local function read_custom_props(filepath)
     local custom = read_custom_from_disk(filepath)
     custom_cache[filepath] = custom
     return custom
-end
-
-local function persist_custom(filepath, updates)
-    if not filepath or not updates then return end
-    local custom, settings = read_custom_from_disk(filepath)
-    if not settings then
-        settings = DocSettings.openSettingsFile()
-        custom = {}
-    end
-    if not settings:readSetting("doc_props") then
-        local ds = DocSettings:hasSidecarFile(filepath) and DocSettings:open(filepath)
-        settings:saveSetting("doc_props", (ds and ds:readSetting("doc_props")) or {})
-    end
-    for k, v in pairs(updates) do
-        custom[k] = v
-    end
-    settings:saveSetting("custom_props", custom)
-    pcall(function() settings:flushCustomMetadata(filepath) end)
-    custom_cache[filepath] = custom
 end
 
 -- =============================================================================
@@ -244,8 +246,8 @@ local function join_identity(names)
     return table.concat(names, "\n")
 end
 
-local function build_identity_list(filepath, authors)
-    local custom = read_custom_props(filepath)
+local function build_identity_list(filepath, authors, custom)
+    custom = custom or read_custom_props(filepath)
     local seen = {}
     local names = {}
 
@@ -314,20 +316,13 @@ local function apply_authors(filepath, authors)
         return prev.identity
     end
 
-    local names, custom, plain = build_identity_list(filepath, authors)
+    local names = build_identity_list(filepath, authors)
     if #names == 0 then return authors end
     local identity = join_identity(names)
     _applied[filepath] = { identity = identity, extras_done = extras_done }
 
-    if custom.authors ~= identity then
-        persist_custom(filepath, {
-            _plain_authors = plain or custom._plain_authors or authors,
-            authors        = identity,
-        })
-        write_bookinfo_authors(filepath, identity)
-    elseif authors and authors ~= identity then
-        write_bookinfo_authors(filepath, identity)
-    end
+    -- Display-only: do not persist identity into custom_props.authors
+    -- or CoverBrowser's authors column.
     return identity
 end
 
@@ -341,6 +336,77 @@ local function combine_title(title, subtitle)
     local suffix = TITLE_SEPARATOR .. subtitle
     if title:sub(-#suffix) == suffix then return title end
     return title .. suffix
+end
+
+-- Restore official custom_props.authors / .title if this patch previously
+-- overwrote them. Only touch values we can identify as our own (the marker
+-- keys _plain_authors / _plain_title, and a current value that still matches
+-- the plain original or the combined display string we would have written).
+-- A later user edit of authors/title is left alone; the marker is still dropped.
+migrate_legacy_display_props = function(filepath)
+    if not filepath or migrated[filepath] then return end
+    migrated[filepath] = true
+
+    local custom, settings = read_custom_from_disk(filepath)
+    if not settings or type(custom) ~= "table" then
+        custom_cache[filepath] = custom or {}
+        return
+    end
+    if custom._plain_authors == nil and custom._plain_title == nil then
+        custom_cache[filepath] = custom
+        return
+    end
+
+    local changed = false
+    local doc_props = settings:readSetting("doc_props")
+    if type(doc_props) ~= "table" then doc_props = {} end
+
+    if custom._plain_authors ~= nil then
+        local plain = custom._plain_authors
+        local current = custom.authors
+        local names = build_identity_list(filepath, plain, custom)
+        local ours = join_identity(names)
+        if current == nil or current == "" or current == plain or current == ours then
+            if type(plain) == "string" and plain ~= "" then
+                if doc_props.authors == plain then
+                    custom.authors = nil
+                else
+                    custom.authors = plain
+                end
+                write_bookinfo_authors(filepath, plain)
+            else
+                custom.authors = nil
+            end
+        end
+        custom._plain_authors = nil
+        changed = true
+    end
+
+    if custom._plain_title ~= nil then
+        local plain = custom._plain_title
+        local current = custom.title
+        local combined = combine_title(plain, custom.subtitle)
+        if current == nil or current == "" or current == plain or current == combined then
+            if type(plain) == "string" and plain ~= "" then
+                if doc_props.title == plain then
+                    custom.title = nil
+                else
+                    custom.title = plain
+                end
+            else
+                custom.title = nil
+            end
+        end
+        custom._plain_title = nil
+        changed = true
+    end
+
+    if changed then
+        settings:saveSetting("custom_props", custom)
+        pcall(function() settings:flushCustomMetadata(filepath) end)
+        logger.info("authors-and-title: migrated legacy display metadata for", filepath)
+    end
+    custom_cache[filepath] = custom
 end
 
 local function subtitle_of(filepath, custom)
@@ -374,7 +440,7 @@ local function plain_title_of(filepath, current_title, custom)
     return ""
 end
 
-local function full_title_for(filepath, current_title, persist_for_simpleui)
+local function full_title_for(filepath, current_title, _persist_for_simpleui)
     if not role_enabled("subtitle") then
         return current_title
     end
@@ -384,17 +450,10 @@ local function full_title_for(filepath, current_title, persist_for_simpleui)
     if not sub then
         return current_title or plain
     end
-    if not OPTIONS.use_full_title_in_simpleui and persist_for_simpleui then
-        persist_for_simpleui = false
-    end
+    -- _persist_for_simpleui is accepted for call-site compatibility but is
+    -- ignored: combined title is display-only and is not written to
+    -- custom_props.title. Hooks already inject it into SimpleUI views.
     local combined = combine_title(plain, sub)
-    if persist_for_simpleui and custom.title ~= combined then
-        persist_custom(filepath, {
-            _plain_title = plain,
-            subtitle     = sub,
-            title        = combined,
-        })
-    end
     return combined
 end
 
@@ -437,6 +496,7 @@ if ok_bi and BookInfo then
                 local fp = file
                 if type(fp) ~= "string" and self and self.file then fp = self.file end
                 if type(fp) == "string" then
+                    props = shallow_copy(props)
                     props.authors = apply_authors(fp, props.authors)
                     apply_titles_to_props(props, fp, false)
                 end
@@ -461,6 +521,8 @@ local function patch_bim()
         function BIM.getBookInfo(self, filepath, ...)
             local info = orig(self, filepath, ...)
             if type(info) == "table" and filepath then
+                -- Copy so we do not mutate CoverBrowser's cached row.
+                info = shallow_copy(info)
                 info.authors = apply_authors(filepath, info.authors)
                 if role_enabled("subtitle") and OPTIONS.use_full_title_in_coverbrowser then
                     info.title = full_title_for(filepath, info.title, false) or info.title
@@ -474,6 +536,7 @@ local function patch_bim()
         function BIM.getDocProps(self, filepath, ...)
             local props = orig(self, filepath, ...)
             if type(props) == "table" and filepath then
+                props = shallow_copy(props)
                 props.authors = apply_authors(filepath, props.authors)
                 if role_enabled("subtitle") and OPTIONS.use_full_title_in_coverbrowser then
                     props.title = full_title_for(filepath, props.title, false) or props.title
@@ -709,15 +772,32 @@ end
 local function closed_option(item)
     if type(item) ~= "table" then return nil end
     local fn = item.checked_func or item.text_func
-    if type(fn) ~= "function" or not debug or not debug.getupvalue then return nil end
-    local i = 1
-    while true do
-        local name, val = debug.getupvalue(fn, i)
-        if not name then break end
-        if name == "option" and type(val) == "string" then return val end
-        i = i + 1
+    if type(fn) ~= "function" then return nil end
+    if not debug or type(debug.getupvalue) ~= "function" then
+        if not ReaderFooter._full_title_upvalue_warned then
+            ReaderFooter._full_title_upvalue_warned = true
+            logger.warn("authors-and-title: debug.getupvalue is unavailable; "
+                .. "Full title menu insert will use item labels only")
+        end
+        return nil
     end
-    return nil
+    local ok, result = pcall(function()
+        local i = 1
+        while true do
+            local name, val = debug.getupvalue(fn, i)
+            if not name then return nil end
+            if name == "option" and type(val) == "string" then return val end
+            i = i + 1
+        end
+    end)
+    if not ok then
+        if not ReaderFooter._full_title_upvalue_warned then
+            ReaderFooter._full_title_upvalue_warned = true
+            logger.warn("authors-and-title: could not inspect footer menu upvalues:", result)
+        end
+        return nil
+    end
+    return result
 end
 
 local function inject_into_item_list(list, footer)
