@@ -32,6 +32,7 @@ Reads the EPUB OPF (EPUB2 and EPUB3) and writes extra fields into the book's sid
 
 - subtitle (`title-type=subtitle`, `dc:subtitle`, or a conservative second `dc:title` when there is no better signal)
 - contributor roles: translator, editor, illustrator, photographer (`dc:creator` / `dc:contributor`, EPUB2 `opf:role`, EPUB3 `meta` role refinements)
+- EPUB 3 series memberships. **Book information → EPUB series** shows one line per series, with the book's position when supplied. With CoverBrowser enabled, **File search → Also search in book metadata** can find a book by any of those names. Library sorting still uses KOReader's primary series.
 
 Extraction runs:
 
@@ -39,7 +40,7 @@ Extraction runs:
 - in CoverBrowser's background extractor (not on every visible tile)
 - when you open a folder: up to 20 books that are not yet done, one file per UI tick. If you move to another folder while a scan is running, the scan switches to the latest folder.
 
-A file is not re-parsed once `custom_props._epub_extra_done` is set, **unless** the EPUB's size or modification time no longer matches the stored `_epub_extra_sig`. The first folder open on a large library can still be slow while new books are processed.
+An older sidecar is refreshed once to collect series. Later scans reuse it until the EPUB's size or modification time changes. The first folder open on a large library can still be slow while new books are processed.
 
 ### `2-ui-authors-and-title.lua`
 
@@ -80,7 +81,7 @@ The patch sets book-level quotes on `:root` / `html` / `body` and uses `content:
 2. Delete the patch files from `koreader/patches/`.
 3. Restart KOReader.
 
-After that, library views use KOReader's normal authors and title. Extracted sidecar fields from `2-epub-extra-metadata.lua` (`subtitle`, `translator(s)`, `illustrator(s)`, `photographer(s)`, `editor(s)`, `_epub_extra_done`, `_epub_extra_sig`) remain in `custom_metadata.lua` and are harmless. To drop them, delete those keys from the book's `custom_metadata.lua` (or remove that sidecar file if you do not need other custom metadata).
+After that, library views use KOReader's normal authors and title. Extracted sidecar fields from `2-epub-extra-metadata.lua` (`subtitle`, `translator(s)`, `illustrator(s)`, `photographer(s)`, `editor(s)`, `epub_series`, `_epub_extra_done`, `_epub_extra_sig`) remain in `custom_metadata.lua` and are harmless. To drop them, delete those keys from the book's `custom_metadata.lua` (or remove that sidecar file if you do not need other custom metadata).
 
 ## Known limitations
 
@@ -113,6 +114,8 @@ The OPF parser can be checked without KOReader:
 lua5.1 tests/test_opf_parser.lua
 # or: luajit tests/test_opf_parser.lua
 ```
+
+For a device check, open [Crossing the Meridian](tests/fixtures/crossing-the-meridian.epub). Book information should list **Tide Tables #4**, **Harbor Almanac #2.10.1**, and **Outer Shoals**. Search your books for `Outer Shoals` with book metadata enabled to find it by its unnumbered series.
 
 Syntax check (LuaJIT, as used by KOReader):
 
