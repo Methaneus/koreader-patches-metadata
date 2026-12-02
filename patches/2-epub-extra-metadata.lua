@@ -156,26 +156,17 @@ local function collect_namespaces(opf)
     }
 end
 
--- Lua patterns cannot make a capture group optional with "?".
--- After the local name the next character must be whitespace, "/", or ">"
--- so "meta" does not match inside "<metadata>".
 local function each_element(xml, local_name, fn)
-    local name = ci(local_name)
-    local pref_attrs = "<([%w%-%.]+):" .. name .. "(%s[^>]*)>(.-)</[%w%-%.]*:" .. name .. "%s*>"
-    for prefix, attrs, inner in xml:gmatch(pref_attrs) do
-        fn(prefix, attrs, inner)
-    end
-    local pref_bare = "<([%w%-%.]+):" .. name .. ">(.-)</[%w%-%.]*:" .. name .. "%s*>"
-    for prefix, inner in xml:gmatch(pref_bare) do
-        fn(prefix, "", inner)
-    end
-    local un_attrs = "<" .. name .. "(%s[^>]*)>(.-)</" .. name .. "%s*>"
-    for attrs, inner in xml:gmatch(un_attrs) do
-        fn("", attrs, inner)
-    end
-    local un_bare = "<" .. name .. ">(.-)</" .. name .. "%s*>"
-    for inner in xml:gmatch(un_bare) do
-        fn("", "", inner)
+    -- Keep document order when prefixed and unprefixed elements are mixed.
+    -- In particular, a self-closing calibre meta has no closing tag to consume.
+    for qname, attrs, start in xml:gmatch("<([%w_.:%-]+)([^>]*)>()") do
+        local prefix, name = qname:match("^([^:]+):(.+)$")
+        if (name or qname):lower() == local_name and not attrs:find("/%s*$") then
+            local close = xml:find("</" .. qname:gsub("(%W)", "%%%1") .. "%s*>", start)
+            if close and fn(prefix or "", attrs, xml:sub(start, close - 1)) then
+                return
+            end
+        end
     end
 end
 
@@ -255,6 +246,7 @@ local function extra_from_custom_props(c)
         photographers = photographers,
         editors = editors,
         subtitle = (type(c.subtitle) == "string" and c.subtitle ~= "") and c.subtitle or nil,
+        epub_series = type(c.epub_series) == "string" and c.epub_series or nil,
     }
 end
 
@@ -262,7 +254,14 @@ local function parse_opf_extra(opf)
     local out = empty_extra()
     if not opf or opf == "" then return out end
 
+    opf = opf:gsub("<!%-%-.-%-%->", "")
     local ns = collect_namespaces(opf)
+    -- A manifest resource or a nested OPF collection can have its own metadata.
+    -- A package's metadata is its first metadata element.
+    each_element(opf, "metadata", function(_, _, inner)
+        opf = inner
+        return true
+    end)
 
     local function is_dc_element(prefix)
         prefix = (prefix or ""):lower()
@@ -310,13 +309,38 @@ local function parse_opf_extra(opf)
         if role then person.role = role end
     end
 
+    local collections, series, positions = {}, {}, {}
     each_element(opf, "meta", function(prefix, attrs, inner)
         if not is_meta_element(prefix) then return end
         local prop = (xml_attr(attrs, "property") or ""):lower()
+        local refines = xml_attr(attrs, "refines")
         if prop == "role" or prop:match("[:%-]role$") then
-            apply_role_refinement(xml_attr(attrs, "refines") or "", extract_text(inner))
+            apply_role_refinement(refines or "", extract_text(inner))
+        elseif prop == "belongs-to-collection" and not refines then
+            local id = xml_attr(attrs, "id")
+            local name = extract_text(inner)
+            if id and name ~= "" then
+                table.insert(collections, { id = id, name = name })
+            end
+        elseif refines then
+            local id = refines:match("^#(.+)$")
+            if id and prop == "collection-type" and not xml_attr(attrs, "scheme") then
+                series[id] = extract_text(inner):lower() == "series"
+            elseif id and prop == "group-position" then
+                positions[id] = extract_text(inner)
+            end
         end
     end)
+    local lines = {}
+    for _, collection in ipairs(collections) do
+        if series[collection.id] then
+            local position = positions[collection.id]
+            local line = collection.name
+            if position and position ~= "" then line = line .. " #" .. position end
+            table.insert(lines, line)
+        end
+    end
+    if #lines > 0 then out.epub_series = table.concat(lines, "\n") end
     each_empty_or_open_tag(opf, "meta", function(prefix, attrs)
         if not is_meta_element(prefix) then return end
         local prop = (xml_attr(attrs, "property") or xml_attr(attrs, "name") or ""):lower()
@@ -434,6 +458,7 @@ end
 
 local DocSettings = require("docsettings")
 local _ = require("gettext")
+local EXTRA_VERSION = 2 -- Earlier sidecars used true and did not extract series.
 
 -- filepath → parsed extras (or false if OPF missing / empty extras)
 local extras_cache = {}
@@ -491,7 +516,7 @@ local function stamp_signature(filepath, sig)
         custom = {}
     end
     custom = custom or {}
-    custom._epub_extra_done = true
+    custom._epub_extra_done = EXTRA_VERSION
     custom._epub_extra_sig = { size = sig.size, mtime = sig.mtime }
     settings:saveSetting("custom_props", custom)
     pcall(function() settings:flushCustomMetadata(filepath) end)
@@ -513,7 +538,7 @@ local function already_done(filepath)
     end
 
     local c = read_custom_props(filepath)
-    if c and c._epub_extra_done then
+    if c and c._epub_extra_done == EXTRA_VERSION then
         local stored = c._epub_extra_sig
         if not stored then
             -- Pre-signature sidecar: stamp the current file and trust the cache.
@@ -668,8 +693,9 @@ local function save_extra_metadata(filepath, extra, sig)
         custom_props.editor = table.concat(extra.editors, "; ")
         custom_props.editors = extra.editors
     end
+    custom_props.epub_series = extra.epub_series
     -- Mark done even when OPF had no extra fields, so we do not re-parse forever
-    custom_props._epub_extra_done = true
+    custom_props._epub_extra_done = EXTRA_VERSION
     if sig then
         custom_props._epub_extra_sig = { size = sig.size, mtime = sig.mtime }
     end
@@ -731,6 +757,7 @@ end
 local function apply_extra_to_props(props, extra)
     if not extra then return props end
     props = props or {}
+    props.epub_series = extra.epub_series
     if extra.subtitle then props.subtitle = extra.subtitle end
     if extra.illustrators and #extra.illustrators > 0 then
         props.illustrator = table.concat(extra.illustrators, "; ")
@@ -786,7 +813,7 @@ end
 if BookInfo.props then
     local seen = {}
     for _, k in ipairs(BookInfo.props) do seen[k] = true end
-    for _, k in ipairs({ "subtitle", "illustrator", "translator", "photographer", "editor" }) do
+    for _, k in ipairs({ "subtitle", "illustrator", "translator", "photographer", "editor", "epub_series" }) do
         if not seen[k] then table.insert(BookInfo.props, k) end
     end
 end
@@ -796,6 +823,7 @@ if BookInfo.prop_text then
     BookInfo.prop_text.translator = _("Translator(s):")
     BookInfo.prop_text.photographer = _("Photographer(s):")
     BookInfo.prop_text.editor = _("Editor(s):")
+    BookInfo.prop_text.epub_series = _("EPUB series:")
 end
 
 -- ---------- CoverBrowser hooks ----------

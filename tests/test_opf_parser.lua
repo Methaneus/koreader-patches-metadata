@@ -151,6 +151,45 @@ local calibre = [[
 ]]
 eq(M.parse_opf_extra(calibre).subtitle, "Beta", "calibre title_type self-closing meta")
 
+-- A publication can belong to different series at different positions, or at no position.
+local memberships = [[
+<package xmlns="http://www.idpf.org/2007/opf" xmlns:p="http://www.idpf.org/2007/opf">
+  <metadata xmlns:other="urn:example:other">
+    <meta name="calibre:series" content="Legacy choice"/>
+    <meta id="a" property="belongs-to-collection">Lake &amp; Hill</meta>
+    <meta refines="#b" property="group-position">2.10.1</meta>
+    <p:meta refines="#c" property="collection-type">series</p:meta>
+    <p:meta id="b" property="belongs-to-collection">Western District</p:meta>
+    <meta id="c" property="belongs-to-collection">Unordered stories</meta>
+    <meta refines="#b" property="collection-type">series</meta>
+    <meta refines="#a" property="group-position">0</meta>
+    <p:meta refines="#a" property="collection-type">series</p:meta>
+    <meta refines="#c" property="belongs-to-collection" id="parent">Umbrella</meta>
+    <meta refines="#parent" property="collection-type">series</meta>
+    <meta id="set" property="belongs-to-collection">Boxed set</meta>
+    <meta refines="#set" property="collection-type">set</meta>
+    <meta id="unknown" property="belongs-to-collection">Unknown</meta>
+    <other:meta refines="#unknown" property="collection-type">series</other:meta>
+    <meta refines="#unknown" property="collection-type" scheme="custom:type">series</meta>
+    <meta refines="#orphan" property="group-position">12</meta>
+    <!-- <meta refines="#c" property="group-position">40</meta> -->
+  </metadata>
+  <collection role="index">
+    <metadata>
+      <meta id="different" property="belongs-to-collection">Resource index</meta>
+      <meta property="collection-type" refines="#different">series</meta>
+    </metadata>
+  </collection>
+</package>]]
+eq(M.parse_opf_extra(memberships).epub_series, "Lake & Hill #0\nWestern District #2.10.1\nUnordered stories",
+    "direct typed series in document order with independent optional positions")
+eq(M.parse_opf_extra(calibre).epub_series, nil, "no additional series row for legacy-only metadata")
+eq(M.parse_opf_extra([[<metadata>
+    <meta id="box" property="belongs-to-collection">Box</meta>
+    <meta refines="#box" property="collection-type">set</meta>
+    <meta id="list" property="belongs-to-collection">Reading list</meta>
+</metadata>]]).epub_series, nil, "untyped collections and sets are not series")
+
 -- 2nd title already contained in the first should not be used
 local contained = [[
 <package xmlns:dc="http://purl.org/dc/elements/1.1/">
